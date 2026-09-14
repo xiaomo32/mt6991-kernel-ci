@@ -1,0 +1,45 @@
+--- a/vendor/oplus/kernel/mm/hybridswap_zram/hybridswap/hybridswap.c
++++ b/vendor/oplus/kernel/mm/hybridswap_zram/hybridswap/hybridswap.c
+@@ -2316,8 +2316,11 @@
+ {
+ 	struct hybridswap_stat *stat = hybridswap_get_stat_obj();
+ 	unsigned long quota = hybridswap_quota_day();
+ 
++	if (unlikely(!stat))
++		return false;
++
+ 	if (hybridswap_dev_life())
+ 		quota /= 10;
+ 	return atomic64_read(&stat->reclaimin_bytes_daily) > quota;
+ }
+@@ -2326,8 +2329,13 @@
+ {
+ 	struct tm tm;
+ 	struct timespec64 ts;
+ 	struct hybridswap_stat *stat = hybridswap_get_stat_obj();
++
++	/* stat 在 deinit 之后会被释放并置 NULL，而本 work 由 24h 定时器调度，
++	 * 定时器在 deinit 里没有被删除，因此这里必须判空。 */
++	if (unlikely(!stat))
++		return;
+ 
+ 	ktime_get_real_ts64(&ts);
+ 	time64_to_tm(ts.tv_sec - sys_tz.tz_minuteswest * 60, 0, &tm);
+ 
+@@ -2519,8 +2527,16 @@
+ }
+ 
+ void hybridswap_global_setting_deinit(void)
+ {
++	/* 修复：原实现只释放 stat 并置 NULL，却没有停掉 24h 周期的 lpc_timer，
++	 * 定时器到期后会在 stat == NULL 的情况下调用
++	 * hybridswap_life_protect_ctrl_work()，写 NULL+0x18 导致内核 Oops。 */
++	if (global_settings.stat) {
++		del_timer_sync(&global_settings.lpc_timer);
++		cancel_work_sync(&global_settings.lpc_work);
++	}
++
+ 	destroy_workqueue(global_settings.reclaim_wq);
+ 	hybridswap_free(global_settings.stat);
+ 	global_settings.stat = NULL;
+ 	global_settings.zram = NULL;

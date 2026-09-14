@@ -1,0 +1,180 @@
+name: MT6991 6.6.118 内核构建（含 hybridswap 空指针守卫）
+
+# 目标：用 OnePlus 官方 6.6.118 源码编出可直接刷入的 Image / AnyKernel3 zip，
+# 并把 hybridswap 空指针守卫（kernel-patches/0001-*.patch）内置进内核镜像。
+# 崩溃现场分析见仓库根目录 手机重启原因-20260914.md。
+
+env:
+  TZ: Asia/Shanghai
+  KERNEL_REPO: OnePlusOSS/android_kernel_oneplus_mt6991
+  KERNEL_BRANCH: oneplus/mt6991_b_16.0.0_oneplus_ace5_ultra
+  KERNEL_NAME: android15-8-g29d86c5fc9dd-abogki428889875-4k
+  CLANG_URL: https://github.com/cctv18/oneplus_sm8650_toolchain/releases/download/LLVM-Clang18-r510928
+
+on:
+  workflow_dispatch:
+    inputs:
+      ksu_type:
+        description: '内置 KernelSU（none = 不带）'
+        required: true
+        type: choice
+        default: 'none'
+        options:
+          - 'none'
+          - 'resukisu'
+          - 'ksunext'
+          - 'ksu'
+      guard_enable:
+        description: '打入 hybridswap 空指针守卫（强烈建议开启）'
+        required: true
+        type: boolean
+        default: true
+      kpm_enable:
+        description: '注入 kpimg（KPatch-Next / KPM 支持）'
+        required: true
+        type: boolean
+        default: false
+      make_release:
+        description: '创建 Release（否则只上传 Artifact）'
+        required: true
+        type: boolean
+        default: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: 检出本仓库（补丁与脚本）
+        uses: actions/checkout@v4
+
+      - name: 安装依赖并准备 Clang18 工具链
+        run: |
+          set -e
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends binutils python-is-python3 libssl-dev libelf-dev bc bison flex zip unzip aria2 ca-certificates
+          mkdir -p "$GITHUB_WORKSPACE/ws"
+          cd "$GITHUB_WORKSPACE/ws"
+          aria2c -q -s16 -x16 -k1M "$CLANG_URL/clang-r510928.zip" -o clang.zip
+          unzip -q clang.zip -d clang18
+          aria2c -q -s16 -x16 -k1M "$CLANG_URL/build-tools.zip" -o build-tools.zip
+          unzip -q build-tools.zip
+          echo "$GITHUB_WORKSPACE/ws/clang18/bin" >> "$GITHUB_PATH"
+          echo "$GITHUB_WORKSPACE/ws/build-tools/bin" >> "$GITHUB_PATH"
+          "$GITHUB_WORKSPACE/ws/clang18/bin/clang" --version | head -2
+
+      - name: 拉取 OnePlus 官方 6.6.118 源码
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE/ws"
+          aria2c -q -s16 -x16 -k1M "https://github.com/$KERNEL_REPO/archive/refs/heads/$KERNEL_BRANCH.zip" -o common.zip
+          unzip -q common.zip
+          mv android_kernel_oneplus_mt6991-* common
+          echo "内核源码版本："
+          grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) ' common/Makefile
+
+      - name: 打补丁（版本串 / 去除 -dirty / 空指针守卫）
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE/ws/common"
+          # 1) 保持与官方一致的版本串（vendor 模块与 KMI 校验依赖它）
+          sed -i 's/^CONFIG_LOCALVERSION=.*/CONFIG_LOCALVERSION="-$KERNEL_NAME"/' arch/arm64/configs/gki_defconfig
+          if grep -q '^CONFIG_LOCALVERSION_AUTO=' arch/arm64/configs/gki_defconfig; then
+            sed -i 's/^CONFIG_LOCALVERSION_AUTO=.*/CONFIG_LOCALVERSION_AUTO=n/' arch/arm64/configs/gki_defconfig
+          else
+            echo 'CONFIG_LOCALVERSION_AUTO=n' >> arch/arm64/configs/gki_defconfig
+          fi
+          grep '^CONFIG_LOCALVERSION' arch/arm64/configs/gki_defconfig
+          # 2) 去掉 ABI 保护列表与 -dirty 后缀
+          rm -f android/abi_gki_protected_exports_*
+          sed -i 's/ -dirty//g' scripts/setlocalversion
+          sed -i '$i res=$(echo "$res" | sed '\''s/-dirty//g'\'')' scripts/setlocalversion
+          sed -i 's/check_defconfig//' build.config.gki || true
+          # 3) hybridswap 空指针守卫（内置 kprobe，一天一次的冷路径）
+          if [ "${{ inputs.guard_enable }}" = "true" ]; then
+            patch -p1 < "$GITHUB_WORKSPACE/kernel-patches/0001-hybridswap-lpc-null-guard.patch"
+            grep -n 'oplus_hybridswap_lpc_guard' kernel/Makefile
+          else
+            echo '跳过守卫补丁（guard_enable=false）'
+          fi
+
+      - name: 内置 KernelSU（可选）
+        if: inputs.ksu_type != 'none'
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE/ws/common"
+          case "${{ inputs.ksu_type }}" in
+            resukisu)
+              curl -LSs "https://raw.githubusercontent.com/ReSukiSU/ReSukiSU/main/kernel/setup.sh" | bash -s main ;;
+            ksunext)
+              curl -LSs "https://raw.githubusercontent.com/pershoot/KernelSU-Next/refs/heads/dev-susfs/kernel/setup.sh" | bash -s dev-susfs ;;
+            ksu)
+              curl -LSs "https://raw.githubusercontent.com/tiann/KernelSU/refs/heads/main/kernel/setup.sh" | bash -s main ;;
+          esac
+
+      - name: 编译内核
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE/ws/common"
+          make -j"$(nproc)" ARCH=arm64 O=out LLVM=1 CROSS_COMPILE=aarch64-linux-gnu- KCFLAGS+=-O2 KCFLAGS+=-Wno-error gki_defconfig all
+          ls -la out/arch/arm64/boot/Image
+
+      - name: 校验守卫是否真的进了镜像
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE/ws/common"
+          if [ "${{ inputs.guard_enable }}" != "true" ]; then
+            echo '未启用守卫，跳过校验'; exit 0
+          fi
+          test -f out/kernel/oplus_hybridswap_lpc_guard.o
+          nm out/vmlinux | grep -i lpc_guard
+          strings out/vmlinux | grep -m1 'hybridswap-lpc-guard'
+          echo 'OK：守卫已编译进 vmlinux'
+
+      - name: 注入 kpimg（可选）
+        if: inputs.kpm_enable
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE/ws"
+          aria2c -q -o kptools "https://github.com/KernelSU-Next/KPatch-Next/releases/latest/download/kptools-linux"
+          aria2c -q -o kpimg "https://github.com/KernelSU-Next/KPatch-Next/releases/latest/download/kpimg-linux"
+          chmod +x kptools kpimg
+          ./kptools -p -i common/out/arch/arm64/boot/Image -k ./kpimg -o common/out/arch/arm64/boot/Image.kpm
+          mv common/out/arch/arm64/boot/Image.kpm common/out/arch/arm64/boot/Image
+          echo '已注入 kpimg'
+
+      - name: 打包 AnyKernel3
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE/ws"
+          git clone --depth=1 -q https://github.com/cctv18/AnyKernel3
+          rm -rf AnyKernel3/.git
+          cp common/out/arch/arm64/boot/Image AnyKernel3/
+          cd AnyKernel3
+          ZIP="AK3_MT6991_6.6.118_$(date +%Y%m%d_%H%M).zip"
+          zip -q -r "$ZIP" . -x '*.zip'
+          mv "$ZIP" "$GITHUB_WORKSPACE/ws/"
+          echo "ZIP_NAME=$ZIP" >> "$GITHUB_ENV"
+          echo "打包完成：$ZIP"
+
+      - name: 上传构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: mt6991-6.6.118-kernel
+          if-no-files-found: error
+          path: |
+            ws/${{ env.ZIP_NAME }}
+            ws/common/out/arch/arm64/boot/Image
+            ws/common/out/.config
+            kernel-patches/
+            vendor-patches/
+
+      - name: 创建 Release（可选）
+        if: inputs.make_release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          TAG="mt6991-6.6.118-$(date +%Y%m%d-%H%M)"
+          gh release create "$TAG" "$GITHUB_WORKSPACE/ws/$ZIP_NAME" "$GITHUB_WORKSPACE/ws/common/out/arch/arm64/boot/Image" --title "$TAG" --notes "官方 6.6.118 源码；守卫=${{ inputs.guard_enable }}；KSU=${{ inputs.ksu_type }}；kpm=${{ inputs.kpm_enable }}"
