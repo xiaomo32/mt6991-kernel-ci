@@ -122,6 +122,7 @@ jobs:
           wget -q https://github.com/xiaomo32/oppo_oplus_realme_sm8750/raw/refs/heads/main/patch_cpuinfo.py
           sed -i 's#TARGET = Path("common/arch/arm64/kernel/cpuinfo.c")#TARGET = Path("arch/arm64/kernel/cpuinfo.c")#' patch_cpuinfo.py
           python3 patch_cpuinfo.py
+          sed -i 's/char \*next_path;/const char *next_path;/' tools/lib/bpf/libbpf.c
           grep -n "kirin9020_c_show_spoof" arch/arm64/kernel/cpuinfo.c | head
       - name: 编译内核
         run: |
