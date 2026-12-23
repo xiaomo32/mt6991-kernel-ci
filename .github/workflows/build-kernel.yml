@@ -105,7 +105,7 @@ jobs:
         run: |
           set -e
           cd "$GITHUB_WORKSPACE/ws/common"
-                    case "${{ inputs.ksu_type }}" in
+          case "${{ inputs.ksu_type }}" in
             sukisu)
               curl -LSs "https://raw.githubusercontent.com/SukiSU-Nova/SukiSU-Nova/main/kernel/setup.sh" | bash -s v3.0.0 ;;
             resukisu)
