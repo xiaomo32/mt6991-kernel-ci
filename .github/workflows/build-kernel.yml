@@ -24,7 +24,7 @@ on:
           - 'resukisu'
           - 'ksunext'
           - 'ksu'
-          - 'bakasu'
+          - 'sukisu'
       guard_enable:
         description: '打入 hybridswap 空指针守卫（强烈建议开启）'
         required: true
